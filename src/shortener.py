@@ -4,12 +4,22 @@ from urllib.parse import urlsplit
 
 from base62 import decode, encode
 from hash_table import HashTable
+from linear_probing_hash_table import LinearProbingHashTable
 
 
 class Shortener:
-    def __init__(self):
-        self._url_to_code = HashTable()
-        self._code_to_url = HashTable()
+    def __init__(self, strategy="chaining"):
+        if strategy == "chaining":
+            table_class = HashTable
+        elif strategy == "linear_probing":
+            table_class = LinearProbingHashTable
+        else:
+            raise ValueError(
+                "strategy는 'chaining' 또는 'linear_probing'이어야 합니다"
+            )
+
+        self._url_to_code = table_class()
+        self._code_to_url = table_class()
         self._next_id = 1
 
     @staticmethod
