@@ -4,8 +4,9 @@ import argparse
 import html
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
+from linear_probing_hash_table import LinearProbingHashTable
 from shortener import Shortener
 
 
@@ -18,7 +19,15 @@ class URLShortenerHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, shortener):
         self.shortener = shortener
+        self.linear_probing_shortener = Shortener(strategy="linear_probing")
         super().__init__(server_address, ShortenerRequestHandler)
+
+    def get_shortener(self, strategy):
+        if strategy == "chaining":
+            return self.shortener
+        if strategy == "linear_probing":
+            return self.linear_probing_shortener
+        raise ValueError("알 수 없는 해시 테이블 방식입니다")
 
 
 class ShortenerRequestHandler(BaseHTTPRequestHandler):
@@ -38,7 +47,7 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
         self._send_response(status, "application/json; charset=utf-8", body)
 
-    def _read_url_from_json(self):
+    def _read_url_and_strategy_from_json(self):
         content_type = self.headers.get("Content-Type", "")
         if content_type.partition(";")[0].strip().lower() != "application/json":
             raise ValueError("JSON 본문이 필요합니다")
@@ -58,25 +67,62 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("요청 본문이 잘렸습니다")
 
         payload = json.loads(body.decode("utf-8"), object_pairs_hook=tuple)
-        if not isinstance(payload, tuple) or len(payload) != 1:
-            raise ValueError("JSON 본문은 url 항목 하나를 포함해야 합니다")
-        entry = payload[0]
-        if (
-            not isinstance(entry, tuple)
-            or len(entry) != 2
-            or entry[0] != "url"
-            or not isinstance(entry[1], str)
-        ):
+        if not isinstance(payload, tuple):
+            raise ValueError("JSON 본문은 객체여야 합니다")
+
+        url = None
+        has_url = False
+        strategy = "chaining"
+        has_strategy = False
+        for entry in payload:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError("JSON 항목 형식이 올바르지 않습니다")
+            name, value = entry
+            if name == "url" and not has_url and isinstance(value, str):
+                url = value
+                has_url = True
+            elif (
+                name == "strategy"
+                and not has_strategy
+                and isinstance(value, str)
+            ):
+                strategy = value
+                has_strategy = True
+            else:
+                raise ValueError("JSON은 url과 선택적 strategy만 포함할 수 있습니다")
+
+        if not has_url:
             raise ValueError("url은 문자열이어야 합니다")
-        return entry[1]
+        return url, strategy
+
+    @staticmethod
+    def _strategy_from_query(query):
+        strategy = "chaining"
+        has_strategy = False
+        for name, value in parse_qsl(query, keep_blank_values=True):
+            if name != "strategy":
+                continue
+            if has_strategy:
+                raise ValueError("strategy는 한 번만 지정할 수 있습니다")
+            strategy = value
+            has_strategy = True
+        return strategy
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        request = urlsplit(self.path)
+        path = request.path
+        try:
+            strategy = self._strategy_from_query(request.query)
+            shortener = self.server.get_shortener(strategy)
+        except ValueError:
+            self._send_json_error(404, "해시 테이블 방식을 찾을 수 없습니다")
+            return
+
         if path == "/":
-            self._send_homepage()
+            self._send_homepage(strategy)
             return
         if path == "/table":
-            self._send_table_page()
+            self._send_table_page(strategy)
             return
 
         code = path[1:] if path.startswith("/") else ""
@@ -84,7 +130,7 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
             self._send_json_error(404, "단축 코드를 찾을 수 없습니다")
             return
         try:
-            url = self.server.shortener.expand(code)
+            url = shortener.expand(code)
         except ValueError:
             self._send_json_error(404, "단축 코드를 찾을 수 없습니다")
             return
@@ -103,8 +149,9 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            url = self._read_url_from_json()
-            code = self.server.shortener.shorten(url)
+            url, strategy = self._read_url_and_strategy_from_json()
+            shortener = self.server.get_shortener(strategy)
+            code = shortener.shorten(url)
         except ValueError:
             self._send_json_error(400, "잘못된 JSON 또는 URL입니다")
             return
@@ -114,7 +161,7 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
         self._send_response(200, "application/json; charset=utf-8", body)
 
-    def _send_homepage(self):
+    def _send_homepage(self, strategy):
         page = """<!doctype html>
 <html lang="ko">
 <head>
@@ -140,6 +187,8 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
     .url-row { display: flex; gap: 10px; }
     input { min-width: 0; flex: 1; padding: 14px 15px; border: 1px solid #d6dce8;
       border-radius: 11px; font: inherit; outline: none; }
+    select { width: 100%; margin-bottom: 16px; padding: 12px 13px;
+      border: 1px solid #d6dce8; border-radius: 11px; background: white; font: inherit; }
     input:focus { border-color: #4263eb; box-shadow: 0 0 0 3px #4263eb20; }
     button { border: 0; border-radius: 11px; padding: 0 20px; color: white;
       background: #3158d8; font: inherit; font-weight: 700; cursor: pointer; }
@@ -163,6 +212,11 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
     <p class="intro">URL을 입력하면 바로 사용할 수 있는 짧은 링크를 만들어 드립니다.</p>
     <section class="card">
       <form id="shorten-form" action="/shorten" method="post">
+        <label for="strategy-input">해시 충돌 처리 방식</label>
+        <select id="strategy-input" name="strategy">
+          <option value="chaining"__CHAINING_SELECTED__>개별 체이닝</option>
+          <option value="linear_probing"__LINEAR_SELECTED__>선형 탐지</option>
+        </select>
         <label for="url-input">단축할 URL</label>
         <div class="url-row">
           <input id="url-input" name="url" type="url" placeholder="https://example.com/your-long-link"
@@ -173,12 +227,18 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
       </form>
       <div id="shorten-result" aria-live="polite"></div>
     </section>
-    <p class="footer">저장된 해시 테이블 보기: <a href="/table">충돌 시각화</a></p>
+    <p class="footer">저장된 해시 테이블 보기:
+      <a id="table-link" href="/table?strategy=__SELECTED_STRATEGY__">충돌 시각화</a></p>
   </main>
   <script>
     const form = document.querySelector("#shorten-form");
     const input = document.querySelector("#url-input");
+    const strategyInput = document.querySelector("#strategy-input");
+    const tableLink = document.querySelector("#table-link");
     const result = document.querySelector("#shorten-result");
+    strategyInput.addEventListener("change", () => {
+      tableLink.href = `/table?strategy=${encodeURIComponent(strategyInput.value)}`;
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       result.textContent = "링크를 만드는 중입니다…";
@@ -186,15 +246,15 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
         const response = await fetch("/shorten", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: input.value })
+          body: JSON.stringify({ url: input.value, strategy: strategyInput.value })
         });
         const payload = await response.json();
         if (!response.ok) {
           throw new Error(payload.error || "URL을 처리하지 못했습니다.");
         }
         const link = document.createElement("a");
-        link.href = `/${encodeURIComponent(payload.code)}`;
-        link.textContent = `${location.origin}${link.pathname}`;
+        link.href = `/${encodeURIComponent(payload.code)}?strategy=${encodeURIComponent(strategyInput.value)}`;
+        link.textContent = `${location.origin}${link.pathname}${link.search}`;
         result.replaceChildren(document.createTextNode("완료! 단축 링크:"), link);
       } catch (error) {
         result.textContent = error.message;
@@ -204,45 +264,76 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
 </body>
 </html>
 """
+        page = page.replace(
+            "__CHAINING_SELECTED__",
+            " selected" if strategy == "chaining" else "",
+        )
+        page = page.replace(
+            "__LINEAR_SELECTED__",
+            " selected" if strategy == "linear_probing" else "",
+        )
+        page = page.replace("__SELECTED_STRATEGY__", strategy)
         self._send_response(
             200,
             "text/html; charset=utf-8",
             page.encode("utf-8"),
         )
 
-    def _send_table_page(self):
-        table = self.server.shortener._url_to_code
+    @staticmethod
+    def _append_horner_trace(fragments, table, url):
+        fragments.append(
+            '<details><summary>문자별 호너 계산 과정</summary><ol class="trace">'
+        )
+        previous = 0
+        for character_index, (character, value) in enumerate(
+            zip(url, table.hash_trace(url)), 1
+        ):
+            codepoint = ord(character)
+            escaped_character = html.escape(character)
+            fragments.append(
+                f'<li><span>{character_index}.</span> '
+                f'<code>{escaped_character}</code> '
+                f'(U+{codepoint:04X}): '
+                f'(31 × {previous} + {codepoint}) % '
+                f'{table.capacity} = {value}</li>'
+            )
+            previous = value
+        fragments.append("</ol></details>")
+
+    def _render_chaining_buckets(self, table):
         buckets = [[] for _ in range(table.capacity)]
         for url, code in table.items():
             buckets[table.bucket_index(url)].append((url, code))
 
-        bucket_sections = []
+        fragments = []
         for bucket_index, chain in enumerate(buckets):
             collision_class = " has-collision" if len(chain) > 1 else ""
-            bucket_sections.append(
+            fragments.append(
                 f'<section class="bucket{collision_class}" '
                 f'data-bucket-index="{bucket_index}" '
-                f'data-chain-length="{len(chain)}">'
+                f'data-chain-length="{len(chain)}" '
+                f'data-collision="{str(len(chain) > 1).lower()}">'
                 f'<div class="bucket-heading"><h2>버킷 {bucket_index}</h2>'
                 f'<span>{len(chain)}개 항목</span></div>'
             )
             if not chain:
-                bucket_sections.append(
+                fragments.append(
                     '<p class="empty-chain">비어 있는 체인</p></section>'
                 )
                 continue
 
-            bucket_sections.append('<ol class="chain">')
+            fragments.append('<ol class="chain">')
             for chain_position, (url, code) in enumerate(chain, 1):
-                trace = table.hash_trace(url)
-                final_hash = table.bucket_index(url)
+                original_hash = table.bucket_index(url)
                 escaped_url = html.escape(url, quote=True)
                 escaped_code = html.escape(code, quote=True)
                 collision_label = (
                     "충돌 발생" if len(chain) > 1 else "충돌 없음"
                 )
-                bucket_sections.append(
-                    '<li class="chain-node">'
+                fragments.append(
+                    f'<li class="chain-node" '
+                    f'data-original-hash="{original_hash}" '
+                    f'data-collision="{str(len(chain) > 1).lower()}">'
                     '<div class="node-heading">'
                     f'<span class="node-position">체인 노드 {chain_position}</span>'
                     f'<span class="collision-label">{collision_label}</span>'
@@ -252,29 +343,99 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
                     '<p class="short-code"><span>단축 코드</span>'
                     f'<code>{escaped_code}</code></p>'
                     '<div class="hash-facts">'
-                    f'<span>호너 해시값: <strong>{final_hash}</strong></span>'
+                    f'<span>호너 해시값: <strong>{original_hash}</strong></span>'
                     f'<span>실제 저장 위치: <strong>버킷 {bucket_index}, '
                     f'체인 노드 {chain_position}/{len(chain)}</strong></span>'
                     '</div>'
-                    '<details><summary>문자별 호너 계산 과정</summary>'
-                    '<ol class="trace">'
                 )
-                previous = 0
-                for character_index, (character, value) in enumerate(
-                    zip(url, trace), 1
-                ):
-                    codepoint = ord(character)
-                    escaped_character = html.escape(character)
-                    bucket_sections.append(
-                        f'<li><span>{character_index}.</span> '
-                        f'<code>{escaped_character}</code> '
-                        f'(U+{codepoint:04X}): '
-                        f'(31 × {previous} + {codepoint}) % '
-                        f'{table.capacity} = {value}</li>'
-                    )
-                    previous = value
-                bucket_sections.append("</ol></details></li>")
-            bucket_sections.append("</ol></section>")
+                self._append_horner_trace(fragments, table, url)
+                fragments.append("</li>")
+            fragments.append("</ol></section>")
+        return fragments
+
+    def _render_linear_probing_buckets(self, table):
+        fragments = []
+        for slot_index, entry in enumerate(table._buckets):
+            if entry is None:
+                fragments.append(
+                    f'<section class="bucket" data-bucket-index="{slot_index}" '
+                    f'data-slot-index="{slot_index}" data-chain-length="0" '
+                    'data-collision="false">'
+                    f'<div class="bucket-heading"><h2>버킷 {slot_index}</h2>'
+                    '<span>빈 슬롯</span></div>'
+                    '<p class="empty-chain">비어 있는 슬롯</p></section>'
+                )
+                continue
+
+            url, code = entry
+            original_hash = table.bucket_index(url)
+            probe_path = []
+            probe_index = original_hash
+            for _ in range(table.capacity):
+                probe_path.append(probe_index)
+                if probe_index == slot_index:
+                    break
+                probe_index = (probe_index + 1) % table.capacity
+            else:
+                raise RuntimeError("저장 슬롯까지의 탐지 경로를 계산할 수 없습니다")
+
+            collided = len(probe_path) > 1
+            collision_class = " has-collision" if collided else ""
+            collision_value = str(collided).lower()
+            collision_label = "충돌 발생" if collided else "충돌 없음"
+            escaped_url = html.escape(url, quote=True)
+            escaped_code = html.escape(code, quote=True)
+            path_text = " → ".join(str(index) for index in probe_path)
+            fragments.append(
+                f'<section class="bucket{collision_class}" '
+                f'data-bucket-index="{slot_index}" '
+                f'data-slot-index="{slot_index}" '
+                'data-chain-length="1" '
+                f'data-original-hash="{original_hash}" '
+                f'data-collision="{collision_value}">'
+                f'<div class="bucket-heading"><h2>버킷 {slot_index}</h2>'
+                '<span>저장 항목 1개</span></div>'
+                '<ol class="chain">'
+                f'<li class="chain-node" data-slot-index="{slot_index}" '
+                f'data-original-hash="{original_hash}" '
+                f'data-collision="{collision_value}">'
+                '<div class="node-heading">'
+                f'<span class="node-position">저장 슬롯 {slot_index}</span>'
+                f'<span class="collision-label">{collision_label}</span>'
+                '</div>'
+                '<p class="url-value"><span>원래 URL</span>'
+                f'<code>{escaped_url}</code></p>'
+                '<p class="short-code"><span>단축 코드</span>'
+                f'<code>{escaped_code}</code></p>'
+                '<div class="hash-facts">'
+                f'<span>호너 해시값: <strong>{original_hash}</strong></span>'
+                f'<span>실제 저장 위치: <strong>버킷 {slot_index}</strong></span>'
+                f'<span>탐지 경로: <strong class="probe-path">{path_text}'
+                '</strong></span>'
+                f'<span class="collision-label">{collision_label}</span>'
+                '</div>'
+            )
+            self._append_horner_trace(fragments, table, url)
+            fragments.append("</li></ol></section>")
+        return fragments
+
+    def _send_table_page(self, strategy):
+        shortener = self.server.get_shortener(strategy)
+        table = shortener._url_to_code
+        if isinstance(table, LinearProbingHashTable):
+            bucket_sections = self._render_linear_probing_buckets(table)
+            strategy_label = "선형 탐지"
+            strategy_description = (
+                "각 URL은 호너 해시로 시작 버킷을 정한 뒤 빈 슬롯을 찾을 때까지 "
+                "다음 슬롯으로 이동합니다. 실제 저장 슬롯과 탐지 경로를 표시합니다."
+            )
+        else:
+            bucket_sections = self._render_chaining_buckets(table)
+            strategy_label = "개별 체이닝"
+            strategy_description = (
+                "각 버킷의 연결 리스트는 실제 URL→코드 해시 테이블에서 "
+                "가져옵니다. 항목별 호너 계산과 체인 위치를 표시합니다."
+            )
 
         page = f"""<!doctype html>
 <html lang="ko">
@@ -307,6 +468,11 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
     .has-collision .bucket-heading {{ background: #fff8ed; }}
     h2 {{ margin: 0; font-size: 1rem; }}
     .bucket-heading span {{ color: #7a8497; font-size: .82rem; }}
+    .table-toolbar {{ display: flex; flex-wrap: wrap; align-items: center;
+      gap: 10px; margin: 0 0 20px; }}
+    .table-toolbar label {{ color: #536078; font-size: .9rem; font-weight: 700; }}
+    .table-toolbar select {{ min-width: 190px; padding: 9px 11px;
+      border: 1px solid #d6dce8; border-radius: 9px; background: white; font: inherit; }}
     .empty-chain {{ margin: 0; padding: 22px 16px; color: #9aa3b2; font-size: .9rem; }}
     .chain {{ display: grid; gap: 12px; margin: 0; padding: 14px; list-style: none; }}
     .chain-node {{ min-width: 0; padding: 14px; border: 1px solid #e7ebf2;
@@ -324,6 +490,7 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
     .hash-facts {{ justify-content: flex-start; margin: 12px 0; color: #536078;
       font-size: .8rem; }}
     .hash-facts strong {{ color: #172033; }}
+    .probe-path {{ font-family: ui-monospace, SFMono-Regular, monospace; }}
     details {{ margin-top: 12px; border-top: 1px solid #edf0f5; padding-top: 10px; }}
     summary {{ color: #3158d8; font-size: .84rem; font-weight: 700; cursor: pointer; }}
     .trace {{ display: grid; gap: 5px; max-height: 300px; overflow: auto;
@@ -333,12 +500,20 @@ class ShortenerRequestHandler(BaseHTTPRequestHandler):
 </head>
 <body>
   <main>
-    <a class="back" href="/">← URL 단축기로 돌아가기</a>
+    <a class="back" href="/?strategy={strategy}">← URL 단축기로 돌아가기</a>
+    <div class="table-toolbar">
+      <label for="table-strategy">표시 방식</label>
+      <form action="/table" method="get">
+        <select id="table-strategy" name="strategy" onchange="this.form.submit()">
+          <option value="chaining"{" selected" if strategy == "chaining" else ""}>개별 체이닝</option>
+          <option value="linear_probing"{" selected" if strategy == "linear_probing" else ""}>선형 탐지</option>
+        </select>
+      </form>
+    </div>
     <div class="eyebrow">Live data structure</div>
-    <h1>해시 테이블 시각화</h1>
-    <p class="intro">각 버킷은 실제 URL→코드 해시 테이블에서 다시 구성했습니다.
-      호너 계산의 중간값, 최종 해시값, 버킷 위치와 체인 순서를 확인할 수 있습니다.
-      항목이 둘 이상인 버킷은 충돌로 강조됩니다.</p>
+    <h1>해시 테이블 시각화 · {strategy_label}</h1>
+    <p class="intro">{strategy_description}
+      문자별 호너 계산 과정과 충돌 여부도 확인할 수 있습니다.</p>
     <div class="summary">
       <span>버킷 수: {table.capacity}</span>
       <span>저장된 URL: {table.size}</span>
