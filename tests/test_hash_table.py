@@ -51,6 +51,22 @@ class TestHashTable(unittest.TestCase):
         self.assertEqual(table.get(url_i), "code-i")
         self.assertEqual(table.size, 2)
 
+    def test_google_and_yonsei_collide_at_bucket_three(self):
+        table = HashTable()
+        google_url = "https://google.com"
+        yonsei_url = "https://yonsei.ac.kr"
+
+        self.assertEqual(table.capacity, 8)
+        self.assertEqual(table.bucket_index(google_url), 3)
+        self.assertEqual(table.bucket_index(yonsei_url), 3)
+
+        table.put(google_url, "google-code")
+        table.put(yonsei_url, "yonsei-code")
+
+        self.assertEqual(table.get(google_url), "google-code")
+        self.assertEqual(table.get(yonsei_url), "yonsei-code")
+        self.assertEqual(table.size, 2)
+
     def test_resize_only_after_load_factor_exceeds_point_75(self):
         table = HashTable()
 
